@@ -51,7 +51,7 @@ class Builder {
   end: FlowNode;
   returns: FlowNode[] = [];
   shadowed = new Set<string>();
-  constructor(public name: string, public diagnostics: Diagnostic[], private functions: Set<string>, private macros: Set<string>, private headers: Set<string>, width: number, private constants = new Map<string, number>()) {
+  constructor(public name: string, public diagnostics: Diagnostic[], private functions: Set<string>, private macros: Set<string>, private headers: Set<string>, width: number, private constants = new Map<string, number>(), private stringConstants = new Map<string, string>()) {
     this.end = this.add('terminal', '終了', 120, 0);
     this.outerLane = width + 280;
   }
@@ -60,8 +60,8 @@ class Builder {
     if (this.count >= 1200) throw new Error('図形が多すぎます。関数やコードを分割して変換してください。');
     if (source && label) {
       const used = new Set<string>();
-      walk(source, n => { if (n.type === 'identifier' && this.constants.has(n.text) && label.includes(n.text)) used.add(n.text); });
-      if (used.size) label += '\n' + [...used].map(name => `${name} = ${this.constants.get(name)}`).join('、');
+      walk(source, n => { if (n.type === 'identifier' && (this.constants.has(n.text) || this.stringConstants.has(n.text)) && label.includes(n.text)) used.add(n.text); });
+      if (used.size) label += '\n' + [...used].map(name => `${name} = ${this.constants.get(name) ?? this.stringConstants.get(name)}`).join('、');
     }
     const lines = wrapLabel(label, kind === 'decision' ? 22 : 26);
     const h = kind === 'junction' ? 2 : Math.max(kind === 'decision' ? 112 : 64, kind === 'decision' ? lines.length * 40 + 80 : lines.length * 20 + 28);
@@ -132,7 +132,7 @@ class Builder {
   unsafe(node: SyntaxNode): string | null {
     let reason: string | null = null;
     walk(node, n => {
-      if (n.type === 'identifier' && !this.constants.has(n.text) && this.macros.has(n.text)) reason = `マクロ「${n.text}」の展開結果を確定できません。後続への接続を保留しました。`;
+      if (n.type === 'identifier' && !this.constants.has(n.text) && !this.stringConstants.has(n.text) && this.macros.has(n.text)) reason = `マクロ「${n.text}」の展開結果を確定できません。後続への接続を保留しました。`;
       if (n.type === 'call_expression') {
         const name = text(field(n, 'function'));
         if (this.macros.has(name)) reason = 'マクロによる関数名の置換には未対応です。';
@@ -295,7 +295,7 @@ export function convertTree(root: SyntaxNode, source: string): Conversion {
     }
     if (n.type === 'declaration') for (const d of children(n)) if (d.type === 'function_declarator') { const id = field(d, 'declarator'); if (id?.type === 'identifier') functions.add(id.text); }
   }
-  // Accept only unique, unconditional top-level numeric definitions preceding the function.
+  // Accept only unique, unconditional top-level numeric or string definitions preceding the function.
   // Redefinitions and undef (including nested/conditional ones) invalidate that name conservatively.
   const definitions = new Map<string, SyntaxNode[]>(), invalidated = new Set<string>();
   walk(root, n => {
@@ -308,10 +308,14 @@ export function convertTree(root: SyntaxNode, source: string): Conversion {
     }
   });
   const constantsBefore = (fn: SyntaxNode) => {
-    const result = new Map<string, number>();
+    const result = new Map<string, number>(), strings = new Map<string, string>();
     for (const [name, entries] of definitions) {
       const d = entries[0];
       if (entries.length !== 1 || invalidated.has(name) || d.type !== 'preproc_def' || d.parent?.type !== 'translation_unit' || d.endIndex > fn.startIndex) continue;
+      const raw = (field(d, 'value')?.text ?? '').trim();
+      // Match the literal before trailing comments: // and /* inside a filename are data.
+      const literal = raw.match(/^("(?:[^"\\\r\n]|\\(?:[abfnrtv\\'"?]|[0-7]{1,3}|x[0-9a-fA-F]+))*")\s*(?:(?:\/\*[\s\S]*?\*\/|\/\/[^\r\n]*)\s*)*$/);
+      if (literal) { strings.set(name, literal[1]); continue; }
       let value = (field(d, 'value')?.text ?? '').replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, '').trim();
       while (value.startsWith('(') && value.endsWith(')')) value = value.slice(1, -1).trim();
       // No expression evaluation, suffix/type inference, octal ambiguity, or macro recursion.
@@ -319,12 +323,15 @@ export function convertTree(root: SyntaxNode, source: string): Conversion {
       const numeric = Number(value);
       if (Number.isSafeInteger(numeric) && numeric <= 2147483647) result.set(name, numeric);
     }
-    return result;
+    return { numbers: result, strings };
   };
   for (const n of children(root)) {
     if (n.type === 'function_definition') {
       const name = functionName(n), body = field(n, 'body');
-      if (body) pages.push(new Builder(name, diagnostics, functions, macros, headers, span(body), constantsBefore(n)).build(body));
+      if (body) {
+        const constants = constantsBefore(n);
+        pages.push(new Builder(name, diagnostics, functions, macros, headers, span(body), constants.numbers, constants.strings).build(body));
+      }
     } else if (!['comment', 'preproc_include', 'preproc_def', 'preproc_function_def', 'declaration', 'type_definition', 'struct_specifier', 'enum_specifier'].includes(n.type)) {
       const builder = new Builder('未解決の領域', diagnostics, functions, macros, headers, WIDTH);
       const start = builder.add('terminal', '開始', 120, 40);

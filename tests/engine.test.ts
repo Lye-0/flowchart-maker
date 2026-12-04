@@ -314,3 +314,41 @@ describe('数値define',()=>{
  expect(convert('#include <stdio.h>\n#define printf 3\nint main(){printf("x");}').diagnostics.length).toBeGreaterThan(0);
  });
 });
+
+describe('文字列defineとランキングのファイル入出力',()=>{
+ it('提示プログラムの全7関数を空白なしで変換し元コードを保持する',()=>{
+  const source=readFileSync('tests/fixtures/ranking-file-defines.c','utf8');
+  const r=convert(source);expect(r.diagnostics).toEqual([]);expect(r.pages).toHaveLength(7);
+  for(const p of r.pages)expect(p.nodes.some(n=>n.kind==='unknown'||n.unresolved)).toBe(false);
+  for(const name of ['load_ranking','save_ranking']){
+   const p=r.pages.find(p=>p.name===name)!;
+   const open=p.nodes.find(n=>n.sourceText?.includes('fopen('))!;
+   expect(open.kind).toBe('file');expect(open.label).toContain('RANKING_FILE = "ranking.dat"');
+   expect(source.slice(open.range!.start,open.range!.end)).toBe(open.sourceText);
+   expect(p.edges.some(e=>e.source===open.id)).toBe(true);
+  }
+  mkdirSync('.verification-report/string-defines',{recursive:true});
+  writeFileSync('.verification-report/string-defines/fixed.drawio',toDrawio(r));
+ });
+ it.each(['"ranking.dat" // file','"dir//ranking.dat" /* file */','"dir/*name*/.dat"','"a\\\"b.dat"'])('文字列内の記号と末尾コメントを区別する: %s',value=>{
+  const r=convert('#include <stdio.h>\n#define FILE_NAME '+value+'\nint main(){FILE *fp=fopen(FILE_NAME,"r");fclose(fp);}');
+  expect(r.diagnostics).toEqual([]);expect(r.pages[0].nodes.filter(n=>n.kind==='file')).toHaveLength(2);
+ });
+ it.each([
+ '#define FILE_NAME "a"\n#undef FILE_NAME\n',
+ '#define FILE_NAME "a"\n#define FILE_NAME "b"\n',
+ '#ifdef X\n#define FILE_NAME "a"\n#endif\n',
+ '#define FILE_NAME OTHER\n',
+ '#define FILE_NAME "a" "b"\n',
+ ])('不確定な文字列マクロは推測しない: %s',prefix=>{
+  const r=convert('#include <stdio.h>\n'+prefix+'int main(){FILE *fp=fopen(FILE_NAME,"r");}');
+  expect(r.diagnostics.length).toBeGreaterThan(0);expect(r.pages.at(-1)!.nodes.some(n=>n.kind==='unknown')).toBe(true);
+ });
+ it('文字列定義を数値の乱数範囲と混同しない',()=>{
+  const r=convert('#include <stdlib.h>\n#define LIMIT "128"\nint main(){int n=rand()%LIMIT+1;}');
+  expect(r.pages[0].nodes.some(n=>n.label.includes('1〜128の乱数'))).toBe(false);
+ });
+ it('文字列の関数名マクロを標準関数として呼び出さない',()=>{
+  expect(convert('#include <stdio.h>\n#define fopen "x"\nint main(){fopen("a","r");}').diagnostics.length).toBeGreaterThan(0);
+ });
+});
